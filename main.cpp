@@ -46,6 +46,7 @@
 #define ID_CHECK_SWITCH     3010
 #define ID_CHECK_PERLANG    3011
 #define ID_COMBO_LANG_BASE  3100        // + language index
+#define ID_BTN_LANG_TEST_BASE 3200      // + language index
 #define MAX_LANGS           8
 #define TIMER_WAITING_KEY   4001
 #define TIMER_VERIFY_LANG   4002
@@ -148,6 +149,10 @@ struct AppState {
     LANGID      langIds[MAX_LANGS];     // languages from the user's list, in order
     int         langSound[MAX_LANGS];   // index into SOUNDS
     HWND        hwndLangCombo[MAX_LANGS];
+    HWND        hwndLangLabel[MAX_LANGS];
+    HWND        hwndLangTest[MAX_LANGS];
+    HWND        hwndCheckEnabled;
+    HWND        hwndLblSound;
     int         clientHeight;           // client area height needed by the controls
     bool        triggerHeld;        // hotkey is down (ignore auto-repeat)
     bool        swallowUp;          // consume the matching key-up
@@ -871,6 +876,22 @@ void ShowTrayMenu(HWND hwnd) {
     DestroyMenu(hMenu);
 }
 
+// Enables only the sound controls that matter: none while the sound is off,
+// otherwise either the single sound or the per-language rows.
+static void UpdateSoundControls() {
+    bool single  = g.enabled && !g.soundPerLang;
+    bool perLang = g.enabled && g.soundPerLang;
+    EnableWindow(g.hwndLblSound,     single);
+    EnableWindow(g.hwndCombo,        single);
+    EnableWindow(g.hwndBtnTest,      single);
+    EnableWindow(g.hwndCheckPerLang, g.enabled);
+    for (int i = 0; i < g.langCount; i++) {
+        EnableWindow(g.hwndLangLabel[i], perLang);
+        EnableWindow(g.hwndLangCombo[i], perLang);
+        EnableWindow(g.hwndLangTest[i],  perLang);
+    }
+}
+
 // ---- Create main window UI ----
 void CreateControls(HWND hwnd) {
     HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -924,47 +945,53 @@ void CreateControls(HWND hwnd) {
         190, 126, 90, 28, hwnd, (HMENU)ID_BTN_CLEAR, NULL, NULL);
     SendMessageW(g.hwndBtnClear, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-    // Sound selection
-    HWND lbl3 = CreateWindowExW(0, L"STATIC", L"Sound type:",
+    // Language switch checkbox (not part of the sound settings)
+    g.hwndCheckSwitch = CreateWindowExW(0, L"BUTTON",
+        L"Switch input language myself (and verify it switched)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        10, 164, 360, 20, hwnd, (HMENU)ID_CHECK_SWITCH, NULL, NULL);
+    SendMessageW(g.hwndCheckSwitch, WM_SETFONT, (WPARAM)hFont, TRUE);
+    SendMessageW(g.hwndCheckSwitch, BM_SETCHECK, g.switchLang ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    CreateWindowExW(0, L"STATIC", NULL,
+        WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+        10, 192, 360, 2, hwnd, NULL, NULL, NULL);
+
+    // ---- Sound group. The master switch comes first, then two exclusive modes:
+    // one sound for every switch, or a sound per language. UpdateSoundControls()
+    // enables only the controls of the active mode.
+    g.hwndCheckEnabled = CreateWindowExW(0, L"BUTTON", L"Play a sound on the hotkey",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        10, 202, 360, 20, hwnd, (HMENU)5001, NULL, NULL);
+    SendMessageW(g.hwndCheckEnabled, WM_SETFONT, (WPARAM)hFont, TRUE);
+    SendMessageW(g.hwndCheckEnabled, BM_SETCHECK, g.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    // Mode 1: one sound
+    int y = 230;
+    g.hwndLblSound = CreateWindowExW(0, L"STATIC", L"Sound type:",
         WS_CHILD | WS_VISIBLE,
-        10, 168, 80, 18, hwnd, NULL, NULL, NULL);
-    SendMessageW(lbl3, WM_SETFONT, (WPARAM)hFont, TRUE);
+        30, y + 4, 95, 18, hwnd, NULL, NULL, NULL);
+    SendMessageW(g.hwndLblSound, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     g.hwndCombo = CreateWindowExW(0, L"COMBOBOX", NULL,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        95, 164, 275, 360, hwnd, (HMENU)ID_COMBO_SOUND, NULL, NULL);
+        130, y, 160, 360, hwnd, (HMENU)ID_COMBO_SOUND, NULL, NULL);
     SendMessageW(g.hwndCombo, WM_SETFONT, (WPARAM)hFont, TRUE);
     for (int i = 0; i < SOUND_COUNT; i++)
         SendMessageW(g.hwndCombo, CB_ADDSTRING, 0, (LPARAM)SOUNDS[i].name);
     SendMessageW(g.hwndCombo, CB_SETCURSEL, (WPARAM)g.soundType, 0);
 
-    // Test sound button
-    g.hwndBtnTest = CreateWindowExW(0, L"BUTTON", L"Test Sound",
+    g.hwndBtnTest = CreateWindowExW(0, L"BUTTON", L"Test",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        10, 200, 120, 28, hwnd, (HMENU)ID_BTN_TEST, NULL, NULL);
+        296, y - 1, 74, 24, hwnd, (HMENU)ID_BTN_TEST, NULL, NULL);
     SendMessageW(g.hwndBtnTest, WM_SETFONT, (WPARAM)hFont, TRUE);
+    y += 32;
 
-    // Enable checkbox
-    HWND chkEnable = CreateWindowExW(0, L"BUTTON", L"Enabled",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        250, 204, 120, 20, hwnd, (HMENU)5001, NULL, NULL);
-    SendMessageW(chkEnable, WM_SETFONT, (WPARAM)hFont, TRUE);
-    SendMessageW(chkEnable, BM_SETCHECK, g.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    // Language switch checkbox
-    g.hwndCheckSwitch = CreateWindowExW(0, L"BUTTON",
-        L"Switch input language myself (and verify it switched)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        10, 238, 360, 20, hwnd, (HMENU)ID_CHECK_SWITCH, NULL, NULL);
-    SendMessageW(g.hwndCheckSwitch, WM_SETFONT, (WPARAM)hFont, TRUE);
-    SendMessageW(g.hwndCheckSwitch, BM_SETCHECK, g.switchLang ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    // Sound per language: a checkbox, then one row per language in the user's list
-    int y = 264;
+    // Mode 2: a sound per language, one row per language in the user's list
     g.hwndCheckPerLang = CreateWindowExW(0, L"BUTTON",
         L"Different sound for each language",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        10, y, 360, 20, hwnd, (HMENU)ID_CHECK_PERLANG, NULL, NULL);
+        30, y, 340, 20, hwnd, (HMENU)ID_CHECK_PERLANG, NULL, NULL);
     SendMessageW(g.hwndCheckPerLang, WM_SETFONT, (WPARAM)hFont, TRUE);
     SendMessageW(g.hwndCheckPerLang, BM_SETCHECK, g.soundPerLang ? BST_CHECKED : BST_UNCHECKED, 0);
     y += 26;
@@ -973,22 +1000,27 @@ void CreateControls(HWND hwnd) {
         wchar_t langName[64] = {};
         if (!GetLocaleInfoW(MAKELCID(g.langIds[i], SORT_DEFAULT), LOCALE_SENGLISHLANGUAGENAME, langName, 64))
             StringCchPrintfW(langName, 64, L"Language %04X", g.langIds[i]);
-        HWND lbl4 = CreateWindowExW(0, L"STATIC", langName,
+        g.hwndLangLabel[i] = CreateWindowExW(0, L"STATIC", langName,
             WS_CHILD | WS_VISIBLE,
-            30, y + 4, 135, 18, hwnd, NULL, NULL, NULL);
-        SendMessageW(lbl4, WM_SETFONT, (WPARAM)hFont, TRUE);
+            48, y + 4, 80, 18, hwnd, NULL, NULL, NULL);
+        SendMessageW(g.hwndLangLabel[i], WM_SETFONT, (WPARAM)hFont, TRUE);
 
         HWND combo = CreateWindowExW(0, L"COMBOBOX", NULL,
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            170, y, 200, 360, hwnd, (HMENU)(INT_PTR)(ID_COMBO_LANG_BASE + i), NULL, NULL);
+            130, y, 160, 360, hwnd, (HMENU)(INT_PTR)(ID_COMBO_LANG_BASE + i), NULL, NULL);
         SendMessageW(combo, WM_SETFONT, (WPARAM)hFont, TRUE);
         for (int s = 0; s < SOUND_COUNT; s++)
             SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)SOUNDS[s].name);
         SendMessageW(combo, CB_SETCURSEL, (WPARAM)g.langSound[i], 0);
-        EnableWindow(combo, g.soundPerLang);
         g.hwndLangCombo[i] = combo;
+
+        g.hwndLangTest[i] = CreateWindowExW(0, L"BUTTON", L"Test",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            296, y - 1, 74, 24, hwnd, (HMENU)(INT_PTR)(ID_BTN_LANG_TEST_BASE + i), NULL, NULL);
+        SendMessageW(g.hwndLangTest[i], WM_SETFONT, (WPARAM)hFont, TRUE);
         y += 28;
     }
+    UpdateSoundControls();
 
     // Separator line (static)
     CreateWindowExW(0, L"STATIC", NULL,
@@ -1068,14 +1100,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             SaveSettings();
         }
-        else if (id == 5001) {  // Enable checkbox
+        else if (id == 5001) {  // "Play a sound on the hotkey" checkbox
             g.enabled = (SendMessageW((HWND)lParam, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            UpdateSoundControls();
             SaveSettings();
+        }
+        else if (id >= ID_BTN_LANG_TEST_BASE && id < ID_BTN_LANG_TEST_BASE + g.langCount) {
+            PlaySoundIndex(g.langSound[id - ID_BTN_LANG_TEST_BASE]);
         }
         else if (id == ID_CHECK_PERLANG) {
             g.soundPerLang = (SendMessageW(g.hwndCheckPerLang, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            for (int i = 0; i < g.langCount; i++)
-                EnableWindow(g.hwndLangCombo[i], g.soundPerLang);
+            UpdateSoundControls();
             SaveSettings();
         }
         else if (id >= ID_COMBO_LANG_BASE && id < ID_COMBO_LANG_BASE + g.langCount) {

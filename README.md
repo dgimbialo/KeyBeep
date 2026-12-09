@@ -73,10 +73,14 @@ Right-click tray icon → **Uninstall**, or run `KeyBeep.exe /uninstall`.
 1. Double-click the tray icon (or right-click → **Open Settings**)
 2. Click **Set Key** and press the desired key (with any modifiers held)
 3. Check/uncheck **Ctrl / Alt / Shift / Win** if needed
-4. Choose a **Sound type** from the dropdown
-5. Press **Test Sound** to verify
-6. Check **Enabled** — the window can be closed; KeyBeep keeps running in the tray
-7. Optional: check **Switch input language myself (and verify it switched)** (see below)
+4. Optional: check **Switch input language myself (and verify it switched)** (see below)
+5. Check **Play a sound on the hotkey**, then pick one of two modes:
+   - one sound for every press: choose it in **Sound type**, **Test** plays it;
+   - **Different sound for each language**: choose a sound per language, each row
+     has its own **Test** button.
+
+   Only the controls of the active mode are enabled; with the sound off, none are.
+6. Close the window: KeyBeep keeps running in the tray
 
 ### Reliable language switching
 
