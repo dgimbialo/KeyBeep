@@ -33,6 +33,7 @@
 #define ID_TRAY_AUTOSTART   2003
 #define ID_TRAY_INSTALL     2004
 #define ID_TRAY_UNINSTALL   2005
+#define ID_TRAY_OPENLOG     2006
 #define ID_BTN_SET_KEY      3001
 #define ID_BTN_TEST         3002
 #define ID_BTN_CLEAR        3003
@@ -42,7 +43,15 @@
 #define ID_CHECK_ALT        3007
 #define ID_CHECK_SHIFT      3008
 #define ID_CHECK_WIN        3009
+#define ID_CHECK_SWITCH     3010
 #define TIMER_WAITING_KEY   4001
+#define TIMER_VERIFY_LANG   4002
+#define WM_APP_SWITCH_START (WM_USER + 11)
+
+// Language switch verification: check every VERIFY_INTERVAL_MS, re-send the
+// request while the language is still wrong, give up after VERIFY_MAX_CHECKS.
+#define VERIFY_INTERVAL_MS  60
+#define VERIFY_MAX_CHECKS   10
 
 // ---- Sound types ----
 enum SoundType {
@@ -90,6 +99,19 @@ struct AppState {
 
     bool        enabled;
     bool        comboWasActive;
+
+    // Language switching done by KeyBeep itself (replaces the Windows hotkey)
+    bool        switchLang;         // setting: switch input language on hotkey
+    HWND        hwndCheckSwitch;
+    bool        triggerHeld;        // hotkey is down (ignore auto-repeat)
+    bool        swallowUp;          // consume the matching key-up
+    HKL         targetHkl;          // language the current switch must reach
+    HKL         fromHkl;            // language before the switch
+    HWND        targetWnd;          // foreground window at the moment of the press
+    bool        verifying;          // verification timer is running
+    int         verifyChecks;       // checks done so far
+    int         resends;            // requests re-sent so far
+    DWORD       switchTick;         // GetTickCount at the press
 
     // Persistent MIDI Out handle — opened once, reused for every note
     HMIDIOUT    hMidiOut;
@@ -251,6 +273,7 @@ void SaveSettings() {
         val = g.needWin;      RegSetValueExW(hk, L"Win",     0, REG_DWORD, (BYTE*)&val, sizeof(val));
         val = (DWORD)g.soundType; RegSetValueExW(hk, L"Sound", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         val = g.enabled;      RegSetValueExW(hk, L"Enabled", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
+        val = g.switchLang;   RegSetValueExW(hk, L"SwitchLang", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         RegCloseKey(hk);
     }
 }
@@ -272,6 +295,8 @@ void LoadSettings() {
         if (RegQueryValueExW(hk, L"Sound",   NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.soundType  = (SoundType)val;
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hk, L"Enabled", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.enabled    = !!val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hk, L"SwitchLang", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.switchLang = !!val;
         RegCloseKey(hk);
     }
 }
@@ -416,6 +441,159 @@ void UpdateHotkeyLabel() {
     SetWindowTextW(g.hwndStatus, label);
 }
 
+// ---- Input language switching ----
+// The Windows language hotkey fires on key release and is cancelled when another
+// key goes down while it is held, so a fast "` + letter" roll-over loses the
+// switch while KeyBeep still beeps. In this mode KeyBeep swallows the hotkey,
+// asks the focused window for an explicit layout (an absolute request, so
+// re-sending it is harmless), then checks that the layout really changed and
+// re-sends the request while it has not.
+
+static void GetSwitchLogPath(wchar_t* buf, DWORD cch) {
+    wchar_t dir[MAX_PATH] = {};
+    GetInstallDir(dir, MAX_PATH);
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(buf, cch, L"%s\\switch_log.txt", dir);
+}
+
+static void LangName(HKL hkl, wchar_t* buf, int cch) {
+    LANGID lid = LOWORD((UINT_PTR)hkl);
+    if (!GetLocaleInfoW(MAKELCID(lid, SORT_DEFAULT), LOCALE_SISO639LANGNAME, buf, cch))
+        StringCchPrintfW(buf, cch, L"%04X", lid);
+}
+
+static void WindowProcessName(HWND hwnd, wchar_t* buf, DWORD cch) {
+    buf[0] = 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+        wchar_t path[MAX_PATH] = {};
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+            const wchar_t* s = wcsrchr(path, L'\\');
+            StringCchCopyW(buf, cch, s ? s + 1 : path);
+        }
+        CloseHandle(h);
+    }
+    if (!buf[0]) StringCchCopyW(buf, cch, L"?");
+}
+
+// Appends one line to %LOCALAPPDATA%\KeyBeep\switch_log.txt (rotated at 512 KB)
+static void LogSwitch(const wchar_t* result) {
+    wchar_t path[MAX_PATH] = {};
+    GetSwitchLogPath(path, MAX_PATH);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 512 * 1024) {
+        wchar_t old[MAX_PATH] = {};
+        StringCchPrintfW(old, MAX_PATH, L"%s.old", path);
+        MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t from[16], to[16], proc[MAX_PATH];
+    LangName(g.fromHkl, from, 16);
+    LangName(g.targetHkl, to, 16);
+    WindowProcessName(g.targetWnd, proc, MAX_PATH);
+
+    wchar_t line[512] = {};
+    StringCchPrintfW(line, 512,
+        L"%04u-%02u-%02u %02u:%02u:%02u.%03u  %s -> %s  %-13s %4lums  resends=%d  %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        from, to, result, GetTickCount() - g.switchTick, g.resends, proc);
+
+    char utf8[1024] = {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), NULL, NULL);
+    HANDLE hf = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (len > 1) WriteFile(hf, utf8, (DWORD)(len - 1), &written, NULL);
+        CloseHandle(hf);
+    }
+}
+
+// The window that receives the keystrokes: the focused child of the foreground window
+static HWND GetFocusTarget(HWND fg) {
+    DWORD tid = GetWindowThreadProcessId(fg, NULL);
+    GUITHREADINFO gti = { sizeof(gti) };
+    if (tid && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus) return gti.hwndFocus;
+    return fg;
+}
+
+static HKL GetWindowLayout(HWND hwnd) {
+    return GetKeyboardLayout(GetWindowThreadProcessId(hwnd, NULL));
+}
+
+// The layout after 'cur' in the user's language list (wraps around)
+static HKL NextLayout(HKL cur) {
+    HKL list[32];
+    int n = GetKeyboardLayoutList(32, list);
+    if (n <= 0) return cur;
+    int idx = -1;
+    for (int i = 0; i < n && idx < 0; i++)
+        if (list[i] == cur) idx = i;
+    for (int i = 0; i < n && idx < 0; i++)
+        if (LOWORD((UINT_PTR)list[i]) == LOWORD((UINT_PTR)cur)) idx = i;
+    return list[(idx + 1) % n];
+}
+
+static void SendLangRequest(HWND fg, HKL hkl) {
+    HWND focus = GetFocusTarget(fg);
+    PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl);
+    if (focus != fg) PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl);
+}
+
+static void FinishVerify(const wchar_t* result) {
+    KillTimer(g.hwndMain, TIMER_VERIFY_LANG);
+    g.verifying = false;
+    LogSwitch(result);
+}
+
+// Called from the keyboard hook (main thread) on the first key-down of the hotkey
+static void StartLanguageSwitch() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return;
+    HKL cur = GetWindowLayout(GetFocusTarget(fg));
+    // A second press before the first switch landed counts from the pending
+    // target, so two quick presses always mean "switch twice".
+    HKL base = (g.verifying && fg == g.targetWnd) ? g.targetHkl : cur;
+    if (g.verifying) FinishVerify(L"SUPERSEDED");
+
+    g.fromHkl      = base;
+    g.targetHkl    = NextLayout(base);
+    g.targetWnd    = fg;
+    g.switchTick   = GetTickCount();
+    g.verifyChecks = 0;
+    g.resends      = 0;
+    g.verifying    = true;
+
+    SendLangRequest(fg, g.targetHkl);
+    SetTimer(g.hwndMain, TIMER_VERIFY_LANG, VERIFY_INTERVAL_MS, NULL);
+}
+
+static void VerifyLanguageSwitch() {
+    if (!g.verifying) { KillTimer(g.hwndMain, TIMER_VERIFY_LANG); return; }
+    g.verifyChecks++;
+
+    HWND fg = GetForegroundWindow();
+    if (fg != g.targetWnd) { FinishVerify(L"FOCUS-CHANGED"); return; }
+
+    if (GetWindowLayout(GetFocusTarget(fg)) == g.targetHkl) {
+        FinishVerify(g.resends ? L"OK-AFTER-RETRY" : L"OK");
+        return;
+    }
+    if (g.verifyChecks >= VERIFY_MAX_CHECKS) { FinishVerify(L"FAILED"); return; }
+
+    // Give the first request one interval, then re-send on every check
+    if (g.verifyChecks >= 2) {
+        SendLangRequest(fg, g.targetHkl);
+        g.resends++;
+    }
+}
+
 // ---- Low-level keyboard hook ----
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
@@ -461,10 +639,9 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             return CallNextHookEx(g.hKeyboardHook, nCode, wParam, lParam);
         }
 
-        if (!g.waitingForKey && g.enabled && g.triggerVK != 0 &&
-            (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
-        {
-            if (kb->vkCode == g.triggerVK) {
+        if (g.triggerVK != 0 && kb->vkCode == g.triggerVK) {
+            bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            if (down) {
                 bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool alt   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
                 bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
@@ -473,7 +650,23 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (ctrl == g.needCtrl && alt == g.needAlt &&
                     shift == g.needShift && win == g.needWin)
                 {
-                    PostMessageW(g.hwndMain, WM_USER + 10, 0, 0);
+                    // Act once per physical press; auto-repeat only gets swallowed
+                    if (!g.triggerHeld) {
+                        g.triggerHeld = true;
+                        if (g.enabled)    PostMessageW(g.hwndMain, WM_USER + 10, 0, 0);
+                        if (g.switchLang) StartLanguageSwitch();
+                    }
+                    if (g.switchLang) {
+                        // Swallow it: Windows must not run its own (second) switch
+                        g.swallowUp = true;
+                        return 1;
+                    }
+                }
+            } else {
+                g.triggerHeld = false;
+                if (g.swallowUp) {
+                    g.swallowUp = false;
+                    return 1;
                 }
             }
         }
@@ -509,6 +702,7 @@ void ShowTrayMenu(HWND hwnd) {
     GetCursorPos(&pt);
     HMENU hMenu = CreatePopupMenu();
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW, L"Open Settings");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_OPENLOG, L"Open language switch log");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
 
     bool autoStartOn = IsAutoStartEnabled();
@@ -617,16 +811,24 @@ void CreateControls(HWND hwnd) {
     SendMessageW(chkEnable, WM_SETFONT, (WPARAM)hFont, TRUE);
     SendMessageW(chkEnable, BM_SETCHECK, g.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
 
+    // Language switch checkbox
+    g.hwndCheckSwitch = CreateWindowExW(0, L"BUTTON",
+        L"Switch input language myself (and verify it switched)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        10, 238, 360, 20, hwnd, (HMENU)ID_CHECK_SWITCH, NULL, NULL);
+    SendMessageW(g.hwndCheckSwitch, WM_SETFONT, (WPARAM)hFont, TRUE);
+    SendMessageW(g.hwndCheckSwitch, BM_SETCHECK, g.switchLang ? BST_CHECKED : BST_UNCHECKED, 0);
+
     // Separator line (static)
     CreateWindowExW(0, L"STATIC", NULL,
         WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-        10, 240, 360, 2, hwnd, NULL, NULL, NULL);
+        10, 268, 360, 2, hwnd, NULL, NULL, NULL);
 
     // Info label
     HWND info = CreateWindowExW(0, L"STATIC",
         L"App runs in tray. Press the assigned key to hear the sound.",
         WS_CHILD | WS_VISIBLE | SS_CENTER,
-        10, 248, 360, 32, hwnd, NULL, NULL, NULL);
+        10, 276, 360, 32, hwnd, NULL, NULL, NULL);
     SendMessageW(info, WM_SETFONT, (WPARAM)hFont, TRUE);
 
     // Sync checkboxes from loaded state
@@ -695,6 +897,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.enabled = (SendMessageW((HWND)lParam, BM_GETCHECK, 0, 0) == BST_CHECKED);
             SaveSettings();
         }
+        else if (id == ID_CHECK_SWITCH) {
+            g.switchLang = (SendMessageW(g.hwndCheckSwitch, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            SaveSettings();
+        }
+        else if (id == ID_TRAY_OPENLOG) {
+            wchar_t path[MAX_PATH] = {};
+            GetSwitchLogPath(path, MAX_PATH);
+            if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+                MessageBoxW(hwnd, L"No language switches logged yet.", APP_NAME, MB_ICONINFORMATION);
+            else
+                ShellExecuteW(hwnd, L"open", L"notepad.exe", path, NULL, SW_SHOWNORMAL);
+        }
         else if (id == ID_TRAY_SHOW) {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -741,6 +955,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_TIMER:
+        if (wParam == TIMER_VERIFY_LANG) {
+            VerifyLanguageSwitch();
+            return 0;
+        }
         if (wParam == TIMER_WAITING_KEY && g.waitingForKey) {
             g.waitingForKey = false;
             SetWindowTextW(g.hwndBtnSet, L"Set Key");
@@ -854,7 +1072,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     // Create window
     HWND hwnd = CreateWindowExW(0, L"KeyBeepWnd", L"KeyBeep",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 400, 310,
+        CW_USEDEFAULT, CW_USEDEFAULT, 400, 345,
         NULL, NULL, hInstance, NULL);
 
     ShowWindow(hwnd, SW_SHOW);

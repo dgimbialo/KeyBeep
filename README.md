@@ -21,6 +21,7 @@ Useful as an audible confirmation for language-switch keys, mute/unmute keys, PT
 - Global hotkey with optional modifiers (Ctrl / Alt / Shift / Win)
 - 7 sound types: MIDI tones (Low/Mid/High/Double Beep)
 - Sound plays reliably even after system sounds or volume OSD — uses a persistent MIDI Out handle
+- Optional: switches the input language itself and verifies the switch landed (see below)
 - Runs silently in the system tray; settings window on double-click
 - Self-installer: copies itself to `%LOCALAPPDATA%\KeyBeep\` and adds autostart
 - All settings saved to registry — survive reboots
@@ -74,6 +75,33 @@ Right-click tray icon → **Uninstall**, or run `KeyBeep.exe /uninstall`.
 4. Choose a **Sound type** from the dropdown
 5. Press **Test Sound** to verify
 6. Check **Enabled** — the window can be closed; KeyBeep keeps running in the tray
+7. Optional: check **Switch input language myself (and verify it switched)** (see below)
+
+### Reliable language switching
+
+The Windows language hotkey (for example the grave accent key `` ` ``) acts on key
+release and is cancelled when another key goes down while it is still held. When
+you press `` ` `` and start typing quickly, the next letter often goes down before
+`` ` `` comes up: KeyBeep beeps, but Windows does not switch. Tested on Windows 10
+22H2: every such roll-over press was lost.
+
+With **Switch input language myself** checked, KeyBeep:
+
+1. swallows the hotkey, so the Windows hotkey does not run a second switch;
+2. on key-down, asks the focused window for the next layout in your language list
+   (`WM_INPUTLANGCHANGEREQUEST` with an explicit layout);
+3. checks every 60 ms that the layout really changed and re-sends the request
+   while it has not (up to 600 ms);
+4. counts a second quick press from the pending target, so two presses always
+   mean two switches;
+5. writes every switch to `%LOCALAPPDATA%\KeyBeep\switch_log.txt`
+   (tray menu: **Open language switch log**), with the result (`OK`,
+   `OK-AFTER-RETRY`, `FAILED`, `FOCUS-CHANGED`, `SUPERSEDED`), the time it took and
+   the application.
+
+Keep the same key set as the Windows hotkey too: when KeyBeep is not running, or
+the focused window runs as administrator (KeyBeep's hook does not see keys sent
+to elevated windows), Windows switches as before.
 
 ### Sound types
 
@@ -108,6 +136,7 @@ HKCU\Software\KeyBeep
   Win     REG_DWORD   1 = Win modifier required
   Sound   REG_DWORD   SoundType enum value (0–6)
   Enabled REG_DWORD   1 = hook active
+  SwitchLang REG_DWORD 1 = KeyBeep switches the input language itself
 ```
 
 ---
