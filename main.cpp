@@ -48,10 +48,12 @@
 #define TIMER_VERIFY_LANG   4002
 #define WM_APP_SWITCH_START (WM_USER + 11)
 
-// Language switch verification: check every VERIFY_INTERVAL_MS, re-send the
-// request while the language is still wrong, give up after VERIFY_MAX_CHECKS.
+// Language switch verification: runs only after a hotkey press. Checks every
+// VERIFY_INTERVAL_MS and stops at the first check that sees the new language;
+// while it is still wrong the request is re-sent, for at most VERIFY_WINDOW_MS.
 #define VERIFY_INTERVAL_MS  60
-#define VERIFY_MAX_CHECKS   10
+#define VERIFY_WINDOW_MS    2000
+#define VERIFY_MAX_CHECKS   ((VERIFY_WINDOW_MS + VERIFY_INTERVAL_MS - 1) / VERIFY_INTERVAL_MS)
 
 // ---- Sound types ----
 enum SoundType {

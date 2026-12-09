@@ -91,7 +91,8 @@ With **Switch input language myself** checked, KeyBeep:
 2. on key-down, asks the focused window for the next layout in your language list
    (`WM_INPUTLANGCHANGEREQUEST` with an explicit layout);
 3. checks every 60 ms that the layout really changed and re-sends the request
-   while it has not (up to 600 ms);
+   while it has not (up to 2 s); the check runs only after a press and stops as
+   soon as the new layout is seen, nothing is polled between presses;
 4. counts a second quick press from the pending target, so two presses always
    mean two switches;
 5. writes every switch to `%LOCALAPPDATA%\KeyBeep\switch_log.txt`
