@@ -22,6 +22,7 @@ Useful as an audible confirmation for language-switch keys, mute/unmute keys, PT
 - 19 sound types, all played through MIDI Out: beeps plus General MIDI instruments (music box, celesta, vibraphone, marimba, kalimba, harp, ...) and percussion
 - Sound plays reliably even after system sounds or volume OSD — uses a persistent MIDI Out handle
 - Optional: switches the input language itself and verifies the switch landed (see below)
+- Optional: a different sound for each language, so you hear which one is on
 - Runs silently in the system tray; settings window on double-click
 - Self-installer: copies itself to `%LOCALAPPDATA%\KeyBeep\` and adds autostart
 - All settings saved to registry — survive reboots
@@ -104,6 +105,20 @@ Keep the same key set as the Windows hotkey too: when KeyBeep is not running, or
 the focused window runs as administrator (KeyBeep's hook does not see keys sent
 to elevated windows), Windows switches as before.
 
+### A sound per language
+
+With **Different sound for each language** checked, the settings window lists
+every language from your Windows language list with its own sound, and KeyBeep
+plays the sound of the language it switches **to**. So you hear which language is
+on without looking. Defaults: the first language gets *Marimba: up*, the second
+*Vibraphone: ding-dong*. Choosing a sound in a language's list plays it.
+
+Works best together with **Switch input language myself**: then KeyBeep knows the
+target language for sure. When Windows does the switch, KeyBeep guesses the next
+language in the list, and when the Windows switch is lost the sound is wrong too.
+A language not in the list (added after KeyBeep started) uses the main sound.
+Languages are read at startup.
+
 ### Sound types
 
 Choosing a sound in the dropdown plays it, so you can listen through the list.
@@ -166,6 +181,8 @@ HKCU\Software\KeyBeep
   Sound   REG_DWORD   index into the SOUNDS table (0-18)
   Enabled REG_DWORD   1 = hook active
   SwitchLang REG_DWORD 1 = KeyBeep switches the input language itself
+  SoundPerLang REG_DWORD 1 = play the sound of the target language
+  LangSound_XXXX REG_DWORD sound index for language XXXX (LANGID in hex, e.g. 0409)
 ```
 
 ---

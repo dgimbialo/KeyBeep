@@ -44,6 +44,9 @@
 #define ID_CHECK_SHIFT      3008
 #define ID_CHECK_WIN        3009
 #define ID_CHECK_SWITCH     3010
+#define ID_CHECK_PERLANG    3011
+#define ID_COMBO_LANG_BASE  3100        // + language index
+#define MAX_LANGS           8
 #define TIMER_WAITING_KEY   4001
 #define TIMER_VERIFY_LANG   4002
 #define WM_APP_SWITCH_START (WM_USER + 11)
@@ -137,6 +140,15 @@ struct AppState {
     // Language switching done by KeyBeep itself (replaces the Windows hotkey)
     bool        switchLang;         // setting: switch input language on hotkey
     HWND        hwndCheckSwitch;
+
+    // A sound per input language (played for the language being switched to)
+    bool        soundPerLang;
+    HWND        hwndCheckPerLang;
+    int         langCount;
+    LANGID      langIds[MAX_LANGS];     // languages from the user's list, in order
+    int         langSound[MAX_LANGS];   // index into SOUNDS
+    HWND        hwndLangCombo[MAX_LANGS];
+    int         clientHeight;           // client area height needed by the controls
     bool        triggerHeld;        // hotkey is down (ignore auto-repeat)
     bool        swallowUp;          // consume the matching key-up
     HKL         targetHkl;          // language the current switch must reach
@@ -295,6 +307,31 @@ bool SelfUninstall() {
     return true;
 }
 
+// Default sound per language position: rising marimba, then the falling
+// vibraphone "ding-dong", so the first two languages sound clearly different.
+static const int LANG_DEFAULT_SOUNDS[MAX_LANGS] = { 10, 8, 4, 11, 5, 12, 6, 14 };
+
+// Fills g.langIds from the user's language list (one entry per language)
+static void InitLangList() {
+    HKL list[32];
+    int n = GetKeyboardLayoutList(32, list);
+    g.langCount = 0;
+    for (int i = 0; i < n && g.langCount < MAX_LANGS; i++) {
+        LANGID id = LOWORD((UINT_PTR)list[i]);
+        bool dup = false;
+        for (int j = 0; j < g.langCount; j++)
+            if (g.langIds[j] == id) dup = true;
+        if (dup) continue;
+        g.langIds[g.langCount]   = id;
+        g.langSound[g.langCount] = LANG_DEFAULT_SOUNDS[g.langCount];
+        g.langCount++;
+    }
+}
+
+static void LangSoundValueName(LANGID id, wchar_t* buf, int cch) {
+    StringCchPrintfW(buf, cch, L"LangSound_%04X", id);
+}
+
 void SaveSettings() {
     HKEY hk;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, NULL,
@@ -308,11 +345,19 @@ void SaveSettings() {
         val = (DWORD)g.soundType; RegSetValueExW(hk, L"Sound", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         val = g.enabled;      RegSetValueExW(hk, L"Enabled", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         val = g.switchLang;   RegSetValueExW(hk, L"SwitchLang", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
+        val = g.soundPerLang; RegSetValueExW(hk, L"SoundPerLang", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
+        for (int i = 0; i < g.langCount; i++) {
+            wchar_t name[32];
+            LangSoundValueName(g.langIds[i], name, 32);
+            val = (DWORD)g.langSound[i];
+            RegSetValueExW(hk, name, 0, REG_DWORD, (BYTE*)&val, sizeof(val));
+        }
         RegCloseKey(hk);
     }
 }
 
 void LoadSettings() {
+    InitLangList();
     HKEY hk;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
         DWORD val, sz = sizeof(DWORD);
@@ -331,6 +376,15 @@ void LoadSettings() {
         if (RegQueryValueExW(hk, L"Enabled", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.enabled    = !!val;
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hk, L"SwitchLang", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.switchLang = !!val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hk, L"SoundPerLang", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.soundPerLang = !!val;
+        for (int i = 0; i < g.langCount; i++) {
+            wchar_t name[32];
+            LangSoundValueName(g.langIds[i], name, 32);
+            sz = sizeof(DWORD);
+            if (RegQueryValueExW(hk, name, NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS && val < (DWORD)SOUND_COUNT)
+                g.langSound[i] = (int)val;
+        }
         RegCloseKey(hk);
     }
 }
@@ -425,11 +479,13 @@ static DWORD WINAPI SoundThreadProc(LPVOID param) {
     return 0;
 }
 
-void PlayConfiguredSound() {
-    // Snapshot soundType before spawning – avoids race with settings changes
-    DWORD_PTR st = (DWORD_PTR)g.soundType;
-    HANDLE hThread = CreateThread(NULL, 0, SoundThreadProc, (LPVOID)st, 0, NULL);
+static void PlaySoundIndex(int idx) {
+    HANDLE hThread = CreateThread(NULL, 0, SoundThreadProc, (LPVOID)(DWORD_PTR)idx, 0, NULL);
     if (hThread) CloseHandle(hThread);
+}
+
+void PlayConfiguredSound() {
+    PlaySoundIndex(g.soundType);
 }
 
 // ---- VK name helper ----
@@ -614,10 +670,26 @@ static void FinishVerify(const wchar_t* result) {
     LogSwitch(result);
 }
 
-// Called from the keyboard hook (main thread) on the first key-down of the hotkey
-static void StartLanguageSwitch() {
+// Sound for the language of 'hkl'; the main sound for a language not in the list
+static int SoundForLayout(HKL hkl) {
+    LANGID id = LOWORD((UINT_PTR)hkl);
+    for (int i = 0; i < g.langCount; i++)
+        if (g.langIds[i] == id) return g.langSound[i];
+    return g.soundType;
+}
+
+// When Windows does the switch: the layout it should switch to (a guess)
+static HKL PredictNextLayout() {
     HWND fg = GetForegroundWindow();
-    if (!fg) return;
+    if (!fg) return NULL;
+    return NextLayout(GetWindowLayout(GetFocusTarget(fg)));
+}
+
+// Called from the keyboard hook (main thread) on the first key-down of the hotkey.
+// Returns the layout it switches to, or NULL when there is no foreground window.
+static HKL StartLanguageSwitch() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return NULL;
     HKL cur = GetWindowLayout(GetFocusTarget(fg));
     // A second press before the first switch landed counts from the pending
     // target, so two quick presses always mean "switch twice".
@@ -634,6 +706,7 @@ static void StartLanguageSwitch() {
 
     SendLangRequest(fg, g.targetHkl);
     SetTimer(g.hwndMain, TIMER_VERIFY_LANG, VERIFY_INTERVAL_MS, NULL);
+    return g.targetHkl;
 }
 
 static void VerifyLanguageSwitch() {
@@ -715,8 +788,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                     // Act once per physical press; auto-repeat only gets swallowed
                     if (!g.triggerHeld) {
                         g.triggerHeld = true;
-                        if (g.enabled)    PostMessageW(g.hwndMain, WM_USER + 10, 0, 0);
-                        if (g.switchLang) StartLanguageSwitch();
+                        HKL target = NULL;
+                        if (g.switchLang)        target = StartLanguageSwitch();
+                        else if (g.soundPerLang) target = PredictNextLayout();
+                        if (g.enabled) {
+                            int snd = (g.soundPerLang && target) ? SoundForLayout(target) : g.soundType;
+                            PostMessageW(g.hwndMain, WM_USER + 10, (WPARAM)snd, 0);
+                        }
                     }
                     if (g.switchLang) {
                         // Swallow it: Windows must not run its own (second) switch
@@ -881,17 +959,49 @@ void CreateControls(HWND hwnd) {
     SendMessageW(g.hwndCheckSwitch, WM_SETFONT, (WPARAM)hFont, TRUE);
     SendMessageW(g.hwndCheckSwitch, BM_SETCHECK, g.switchLang ? BST_CHECKED : BST_UNCHECKED, 0);
 
+    // Sound per language: a checkbox, then one row per language in the user's list
+    int y = 264;
+    g.hwndCheckPerLang = CreateWindowExW(0, L"BUTTON",
+        L"Different sound for each language",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        10, y, 360, 20, hwnd, (HMENU)ID_CHECK_PERLANG, NULL, NULL);
+    SendMessageW(g.hwndCheckPerLang, WM_SETFONT, (WPARAM)hFont, TRUE);
+    SendMessageW(g.hwndCheckPerLang, BM_SETCHECK, g.soundPerLang ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 26;
+
+    for (int i = 0; i < g.langCount; i++) {
+        wchar_t langName[64] = {};
+        if (!GetLocaleInfoW(MAKELCID(g.langIds[i], SORT_DEFAULT), LOCALE_SENGLISHLANGUAGENAME, langName, 64))
+            StringCchPrintfW(langName, 64, L"Language %04X", g.langIds[i]);
+        HWND lbl4 = CreateWindowExW(0, L"STATIC", langName,
+            WS_CHILD | WS_VISIBLE,
+            30, y + 4, 135, 18, hwnd, NULL, NULL, NULL);
+        SendMessageW(lbl4, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        HWND combo = CreateWindowExW(0, L"COMBOBOX", NULL,
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            170, y, 200, 360, hwnd, (HMENU)(INT_PTR)(ID_COMBO_LANG_BASE + i), NULL, NULL);
+        SendMessageW(combo, WM_SETFONT, (WPARAM)hFont, TRUE);
+        for (int s = 0; s < SOUND_COUNT; s++)
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)SOUNDS[s].name);
+        SendMessageW(combo, CB_SETCURSEL, (WPARAM)g.langSound[i], 0);
+        EnableWindow(combo, g.soundPerLang);
+        g.hwndLangCombo[i] = combo;
+        y += 28;
+    }
+
     // Separator line (static)
     CreateWindowExW(0, L"STATIC", NULL,
         WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-        10, 268, 360, 2, hwnd, NULL, NULL, NULL);
+        10, y + 4, 360, 2, hwnd, NULL, NULL, NULL);
 
     // Info label
     HWND info = CreateWindowExW(0, L"STATIC",
         L"App runs in tray. Press the assigned key to hear the sound.",
         WS_CHILD | WS_VISIBLE | SS_CENTER,
-        10, 276, 360, 32, hwnd, NULL, NULL, NULL);
+        10, y + 12, 360, 32, hwnd, NULL, NULL, NULL);
     SendMessageW(info, WM_SETFONT, (WPARAM)hFont, TRUE);
+    g.clientHeight = y + 12 + 32 + 8;
 
     // Sync checkboxes from loaded state
     SendMessageW(g.hwndCheckCtrl,  BM_SETCHECK, g.needCtrl  ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -912,8 +1022,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InitMidiOut();
         return 0;
 
-    case WM_USER + 10:  // play sound (posted from hook)
-        PlayConfiguredSound();
+    case WM_USER + 10:  // play sound (posted from hook), wParam = index into SOUNDS
+        PlaySoundIndex((int)wParam);
         return 0;
 
     case WM_COMMAND: {
@@ -961,6 +1071,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (id == 5001) {  // Enable checkbox
             g.enabled = (SendMessageW((HWND)lParam, BM_GETCHECK, 0, 0) == BST_CHECKED);
             SaveSettings();
+        }
+        else if (id == ID_CHECK_PERLANG) {
+            g.soundPerLang = (SendMessageW(g.hwndCheckPerLang, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            for (int i = 0; i < g.langCount; i++)
+                EnableWindow(g.hwndLangCombo[i], g.soundPerLang);
+            SaveSettings();
+        }
+        else if (id >= ID_COMBO_LANG_BASE && id < ID_COMBO_LANG_BASE + g.langCount) {
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                int i   = id - ID_COMBO_LANG_BASE;
+                int sel = (int)SendMessageW(g.hwndLangCombo[i], CB_GETCURSEL, 0, 0);
+                if (sel != CB_ERR) {
+                    g.langSound[i] = sel;
+                    PlaySoundIndex(sel);    // preview
+                    SaveSettings();
+                }
+            }
         }
         else if (id == ID_CHECK_SWITCH) {
             g.switchLang = (SendMessageW(g.hwndCheckSwitch, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1139,6 +1266,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 400, 345,
         NULL, NULL, hInstance, NULL);
+
+    // Fit the window to the controls (the language rows depend on the language list)
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    RECT wr = { 0, 0, cr.right, g.clientHeight };
+    AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    SetWindowPos(hwnd, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
