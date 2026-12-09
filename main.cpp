@@ -55,21 +55,53 @@
 #define VERIFY_WINDOW_MS    2000
 #define VERIFY_MAX_CHECKS   ((VERIFY_WINDOW_MS + VERIFY_INTERVAL_MS - 1) / VERIFY_INTERVAL_MS)
 
-// ---- Sound types ----
-enum SoundType {
-    SOUND_BEEP_LOW = 0,
-    SOUND_BEEP_MID,
-    SOUND_BEEP_HIGH,
-    SOUND_DOUBLE_BEEP,
-    SOUND_COUNT
+// ---- Sounds ----
+// Every sound is played on the MIDI Out device (Microsoft GS Wavetable Synth by
+// default) with a General MIDI instrument. Each instrument gets its own MIDI
+// channel at startup, so playing a sound never sends a Program Change.
+#define DRUMS 0xFF                  // GM percussion channel (MIDI channel 10)
+
+struct SoundNote {
+    BYTE key;                       // MIDI note (60 = C4), or GM drum key on DRUMS
+    BYTE vel;                       // velocity 1-127
+    WORD startMs;                   // offset from the start of the sound
+    WORD lenMs;                     // time until Note Off (bells keep ringing until then)
 };
 
-const wchar_t* SOUND_NAMES[] = {
-    L"Beep low (400Hz)",
-    L"Beep medium (800Hz)",
-    L"Beep high (1200Hz)",
-    L"Double Beep"
+struct SoundDef {
+    const wchar_t* name;
+    BYTE program;                   // GM program 0-127 (0-based), or DRUMS
+    BYTE reverb;                    // CC#91 reverb send for the instrument's channel
+    int  noteCount;
+    SoundNote notes[4];
 };
+
+// The index is the value saved in HKCU\Software\KeyBeep\Sound: only append.
+static const SoundDef SOUNDS[] = {
+    { L"Beep low (400Hz)",        80,  0, 1, {{67, 110,   0,  80}} },
+    { L"Beep medium (800Hz)",     80,  0, 1, {{79, 110,   0,  80}} },
+    { L"Beep high (1200Hz)",      80,  0, 1, {{86, 110,   0,  80}} },
+    { L"Double Beep",             80,  0, 2, {{79, 110,   0,  60}, {83, 110,  90,  60}} },
+    { L"Music box: two notes",    10, 50, 2, {{84, 100,   0, 500}, {91, 100,  90, 600}} },
+    { L"Celesta: soft chime",      8, 50, 1, {{88, 100,   0, 500}} },
+    { L"Glockenspiel: ding",       9, 40, 1, {{84,  90,   0, 450}} },
+    { L"Vibraphone: warm",        11, 50, 1, {{76, 100,   0, 600}} },
+    { L"Vibraphone: ding-dong",   11, 50, 2, {{79, 100,   0, 300}, {76, 100, 180, 600}} },
+    { L"Marimba: tap",            12, 30, 1, {{72, 110,   0, 300}} },
+    { L"Marimba: up",             12, 30, 2, {{72, 110,   0, 250}, {79, 110,  80, 300}} },
+    { L"Kalimba: pluck",         108, 40, 1, {{79, 110,   0, 400}} },
+    { L"Harp: arpeggio",          46, 50, 3, {{72, 100,   0, 600}, {76, 100,  45, 600}, {79, 100,  90, 700}} },
+    { L"Electric piano: chord",    4, 50, 2, {{72,  95,   0, 450}, {76,  95,   0, 450}} },
+    { L"Steel drum",             114, 30, 1, {{79, 110,   0, 350}} },
+    { L"Pizzicato strings",       45, 40, 1, {{72, 110,   0, 250}} },
+    { L"Wood block",           DRUMS, 20, 1, {{76, 110,   0, 100}} },
+    { L"Claves",               DRUMS, 20, 1, {{75, 110,   0, 100}} },
+    { L"Triangle",             DRUMS, 20, 1, {{81, 100,   0, 600}} },
+};
+#define SOUND_COUNT ((int)ARRAYSIZE(SOUNDS))
+#define SOUND_BEEP_MID 1
+
+static BYTE g_soundChannel[ARRAYSIZE(SOUNDS)];  // MIDI channel per sound
 
 // ---- Global state ----
 struct AppState {
@@ -85,7 +117,7 @@ struct AppState {
     bool        needWin;
 
     // Sound config
-    SoundType   soundType;
+    int         soundType;          // index into SOUNDS
 
     // UI state
     bool        waitingForKey;      // capturing next keypress as hotkey
@@ -294,7 +326,7 @@ void LoadSettings() {
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hk, L"Win",     NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.needWin    = !!val;
         sz = sizeof(DWORD);
-        if (RegQueryValueExW(hk, L"Sound",   NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.soundType  = (SoundType)val;
+        if (RegQueryValueExW(hk, L"Sound",   NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS && val < (DWORD)SOUND_COUNT) g.soundType = (int)val;
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hk, L"Enabled", NULL, NULL, (BYTE*)&val, &sz) == ERROR_SUCCESS) g.enabled    = !!val;
         sz = sizeof(DWORD);
@@ -312,22 +344,44 @@ static void InitMidiOut() {
         if (midiOutOpen(&g.hMidiOut, 0, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
             g.hMidiOut = NULL;
     }
-    if (g.hMidiOut) {
-        // Program Change ch0: use instrument 80 (Lead 1 square) – a clean buzzy tone
-        // 0xC0 = Program Change status for ch0; data1 = program number
-        DWORD pc = (DWORD)0xC0 | ((DWORD)80 << 8);
-        midiOutShortMsg(g.hMidiOut, pc);
-        // CC#7 = Channel Volume, max (127)
-        DWORD vol = (DWORD)0xB0 | ((DWORD)7 << 8) | ((DWORD)127 << 16);
-        midiOutShortMsg(g.hMidiOut, vol);
+    if (!g.hMidiOut) return;
+
+    // Give every distinct instrument its own channel (skipping the drum channel 9)
+    // and set it up once: Program Change, CC#7 volume max, CC#91 reverb.
+    BYTE chProgram[16];
+    bool chUsed[16] = {};
+    int nextCh = 0;
+    for (int i = 0; i < SOUND_COUNT; i++) {
+        const SoundDef& s = SOUNDS[i];
+        int ch = -1;
+        if (s.program == DRUMS) {
+            ch = 9;
+        } else {
+            for (int c = 0; c < 16 && ch < 0; c++)
+                if (chUsed[c] && c != 9 && chProgram[c] == s.program) ch = c;
+            if (ch < 0) {
+                if (nextCh == 9) nextCh++;
+                ch = (nextCh < 16) ? nextCh++ : 0;  // more than 15 instruments: share ch 0
+            }
+        }
+        g_soundChannel[i] = (BYTE)ch;
+        if (chUsed[ch]) continue;
+        chUsed[ch] = true;
+        chProgram[ch] = s.program;
+        if (s.program != DRUMS)
+            midiOutShortMsg(g.hMidiOut, (DWORD)(0xC0 | ch) | ((DWORD)s.program << 8));
+        midiOutShortMsg(g.hMidiOut, (DWORD)(0xB0 | ch) | (7UL  << 8) | (127UL << 16));
+        midiOutShortMsg(g.hMidiOut, (DWORD)(0xB0 | ch) | (91UL << 8) | ((DWORD)s.reverb << 16));
     }
 }
 
 static void CloseMidiOut() {
     if (!g.hMidiOut) return;
-    // All notes/sound off before closing
-    midiOutShortMsg(g.hMidiOut, 0xB0 | (120 << 8) | (0 << 16)); // All Sound Off
-    midiOutShortMsg(g.hMidiOut, 0xB0 | (123 << 8) | (0 << 16)); // All Notes Off
+    // All notes/sound off on every channel before closing
+    for (DWORD ch = 0; ch < 16; ch++) {
+        midiOutShortMsg(g.hMidiOut, (0xB0 | ch) | (120 << 8)); // All Sound Off
+        midiOutShortMsg(g.hMidiOut, (0xB0 | ch) | (123 << 8)); // All Notes Off
+    }
     midiOutClose(g.hMidiOut);
     g.hMidiOut = NULL;
 }
@@ -336,31 +390,37 @@ static void CloseMidiOut() {
 // Key insight from PiobMasterPro: open HMIDIOUT ONCE at startup and reuse.
 // Opening/closing per note causes failures after any system audio event.
 
-static int FreqToMidiNote(int freq) {
-    double note = 69.0 + 12.0 * log((double)freq / 440.0) / log(2.0);
-    int n = (int)(note + 0.5);
-    if (n < 0) n = 0; if (n > 127) n = 127;
-    return n;
-}
-
-static void PlayMidiTone(int freq, int durationMs) {
-    if (!g.hMidiOut) return;
-    BYTE note = (BYTE)FreqToMidiNote(freq);
-    // Note On ch0
-    midiOutShortMsg(g.hMidiOut, (DWORD)0x90 | ((DWORD)note << 8) | (110UL << 16));
-    Sleep((DWORD)durationMs);
-    // Note Off ch0
-    midiOutShortMsg(g.hMidiOut, (DWORD)0x80 | ((DWORD)note << 8) | (64UL << 16));
-}
-
+// Plays one SoundDef: turns its notes into Note On / Note Off events sorted by
+// time and sends them on the sound's channel. Runs on its own thread.
 static DWORD WINAPI SoundThreadProc(LPVOID param) {
-    SoundType st = (SoundType)(DWORD_PTR)param;
-    switch (st) {
-    case SOUND_BEEP_LOW:           PlayMidiTone(400,  80); break;
-    case SOUND_BEEP_MID:           PlayMidiTone(800,  80); break;
-    case SOUND_BEEP_HIGH:          PlayMidiTone(1200, 80); break;
-    case SOUND_DOUBLE_BEEP:        PlayMidiTone(800, 60); Sleep(30); PlayMidiTone(1000, 60); break;
-    default:                       PlayMidiTone(800, 80); break;
+    int idx = (int)(DWORD_PTR)param;
+    if (!g.hMidiOut || idx < 0 || idx >= SOUND_COUNT) return 0;
+    const SoundDef& s = SOUNDS[idx];
+    DWORD ch = g_soundChannel[idx];
+
+    struct Ev { DWORD t; bool on; BYTE key; BYTE vel; } ev[8];
+    int n = 0;
+    for (int i = 0; i < s.noteCount && i < 4; i++) {
+        const SoundNote& nt = s.notes[i];
+        ev[n++] = { nt.startMs,             true,  nt.key, nt.vel };
+        ev[n++] = { (DWORD)nt.startMs + nt.lenMs, false, nt.key, 64 };
+    }
+    // Insertion sort by time; at the same time Note Off goes first
+    for (int i = 1; i < n; i++) {
+        Ev e = ev[i];
+        int j = i - 1;
+        while (j >= 0 && (ev[j].t > e.t || (ev[j].t == e.t && ev[j].on && !e.on))) {
+            ev[j + 1] = ev[j];
+            j--;
+        }
+        ev[j + 1] = e;
+    }
+
+    DWORD now = 0;
+    for (int i = 0; i < n; i++) {
+        if (ev[i].t > now) { Sleep(ev[i].t - now); now = ev[i].t; }
+        DWORD status = (ev[i].on ? 0x90 : 0x80) | ch;
+        midiOutShortMsg(g.hMidiOut, status | ((DWORD)ev[i].key << 8) | ((DWORD)ev[i].vel << 16));
     }
     return 0;
 }
@@ -794,10 +854,10 @@ void CreateControls(HWND hwnd) {
 
     g.hwndCombo = CreateWindowExW(0, L"COMBOBOX", NULL,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        95, 164, 275, 200, hwnd, (HMENU)ID_COMBO_SOUND, NULL, NULL);
+        95, 164, 275, 360, hwnd, (HMENU)ID_COMBO_SOUND, NULL, NULL);
     SendMessageW(g.hwndCombo, WM_SETFONT, (WPARAM)hFont, TRUE);
     for (int i = 0; i < SOUND_COUNT; i++)
-        SendMessageW(g.hwndCombo, CB_ADDSTRING, 0, (LPARAM)SOUND_NAMES[i]);
+        SendMessageW(g.hwndCombo, CB_ADDSTRING, 0, (LPARAM)SOUNDS[i].name);
     SendMessageW(g.hwndCombo, CB_SETCURSEL, (WPARAM)g.soundType, 0);
 
     // Test sound button
@@ -892,7 +952,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         else if (id == ID_COMBO_SOUND && HIWORD(wParam) == CBN_SELCHANGE) {
             int sel = (int)SendMessageW(g.hwndCombo, CB_GETCURSEL, 0, 0);
-            if (sel != CB_ERR) g.soundType = (SoundType)sel;
+            if (sel != CB_ERR) {
+                g.soundType = sel;
+                PlayConfiguredSound();  // preview the chosen sound
+            }
             SaveSettings();
         }
         else if (id == 5001) {  // Enable checkbox

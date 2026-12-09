@@ -19,7 +19,7 @@ Useful as an audible confirmation for language-switch keys, mute/unmute keys, PT
 ## Features
 
 - Global hotkey with optional modifiers (Ctrl / Alt / Shift / Win)
-- 7 sound types: MIDI tones (Low/Mid/High/Double Beep)
+- 19 sound types, all played through MIDI Out: beeps plus General MIDI instruments (music box, celesta, vibraphone, marimba, kalimba, harp, ...) and percussion
 - Sound plays reliably even after system sounds or volume OSD — uses a persistent MIDI Out handle
 - Optional: switches the input language itself and verifies the switch landed (see below)
 - Runs silently in the system tray; settings window on double-click
@@ -106,8 +106,36 @@ to elevated windows), Windows switches as before.
 
 ### Sound types
 
-| Name | Description |
-|---|---|
+Choosing a sound in the dropdown plays it, so you can listen through the list.
+
+| Name | Instrument (General MIDI) | Notes |
+|---|---|---|
+| Beep low (400Hz) | Lead 1 (square) | G4 |
+| Beep medium (800Hz) | Lead 1 (square) | G5 |
+| Beep high (1200Hz) | Lead 1 (square) | D6 |
+| Double Beep | Lead 1 (square) | G5, B5 |
+| Music box: two notes | Music Box | C6, G6 |
+| Celesta: soft chime | Celesta | E6 |
+| Glockenspiel: ding | Glockenspiel | C6 |
+| Vibraphone: warm | Vibraphone | E5 |
+| Vibraphone: ding-dong | Vibraphone | G5, E5 |
+| Marimba: tap | Marimba | C5 |
+| Marimba: up | Marimba | C5, G5 |
+| Kalimba: pluck | Kalimba | G5 |
+| Harp: arpeggio | Orchestral Harp | C5, E5, G5 |
+| Electric piano: chord | Electric Piano 1 | C5 + E5 |
+| Steel drum | Steel Drums | G5 |
+| Pizzicato strings | Pizzicato Strings | C5 |
+| Wood block | percussion channel | Hi Wood Block |
+| Claves | percussion channel | Claves |
+| Triangle | percussion channel | Open Triangle |
+
+To add a sound, append a line to the `SOUNDS` table in `main.cpp`: name, GM
+program (or `DRUMS`), reverb, and up to 4 notes (key, velocity, start ms, length ms).
+Each instrument gets its own MIDI channel at startup. Only append: the index is
+what is saved in the registry.
+
+---|---|
 | Beep low (400 Hz) | Low MIDI tone, 80 ms |
 | Beep medium (800 Hz) | Mid MIDI tone, 80 ms |
 | Beep high (1200 Hz) | High MIDI tone, 80 ms |
@@ -135,7 +163,7 @@ HKCU\Software\KeyBeep
   Alt     REG_DWORD   1 = Alt modifier required
   Shift   REG_DWORD   1 = Shift modifier required
   Win     REG_DWORD   1 = Win modifier required
-  Sound   REG_DWORD   SoundType enum value (0–6)
+  Sound   REG_DWORD   index into the SOUNDS table (0-18)
   Enabled REG_DWORD   1 = hook active
   SwitchLang REG_DWORD 1 = KeyBeep switches the input language itself
 ```
